@@ -1,0 +1,640 @@
+// ============================================================
+// 基础类型
+// ============================================================
+
+use std::task::Poll::Pending;
+
+pub type Price = f32;   // 可换成 i32 定点，若精度不够
+pub type BarIndex = u32;
+pub type MergedIndex = u32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Direction { Up, Down }
+impl Direction {
+    fn is_up(&self) -> bool {
+        *self == Direction::Up
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmReason {
+    ReverseFxSatisfied,
+    StreamEnd,
+    FeatureSeqBreak,
+    GapBarCross,
+}
+
+// ============================================================
+// 原始K线：只有索引 + 高 + 低
+// ============================================================
+
+#[derive(Debug, Clone, Copy)]
+pub struct RawBar {
+    pub index: BarIndex,
+    pub high: Price,
+    pub low: Price,
+}
+
+// ============================================================
+// 合并K线（包含处理层输出）
+// ============================================================
+
+#[derive(Debug, Clone, Copy)]
+pub struct MergedBar {
+    pub index: MergedIndex,
+    pub high: Price,
+    pub low: Price,
+    pub direction: Direction,
+    pub source_range: (BarIndex, BarIndex), // 原始K线闭区间
+}
+impl MergedBar {
+    fn converage(&self, bar: RawBar) -> bool {
+        (self.high >= bar.high && self.low <= bar.low) || (self.high <= bar.high && self.low >= bar.low)
+    }
+    
+    fn extend(&mut self, bar: RawBar) {
+        match self.direction {
+            Direction::Up => {
+                self.high = self.high.max(bar.high);
+                self.low = self.low.max(bar.low);
+            },
+            Direction::Down => {
+                self.high = self.high.min(bar.high);
+                self.low = self.low.min(bar.low);
+            },
+        }
+        self.source_range.1 = bar.index;
+    }
+}
+
+// ============================================================
+// 分型（分型层输出：形态已锁定）
+// ============================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FenxingKind { Top, Bottom }
+impl FenxingKind {
+    fn opposite(&self) -> FenxingKind {
+        match self {
+            FenxingKind::Top => FenxingKind::Bottom,
+            FenxingKind::Bottom => FenxingKind::Top,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockedReason {
+    ReplacedByExtreme,
+    ConsumedByBi,
+    StreamEnd,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LockedFenxing {
+    pub kind: FenxingKind,
+    pub pivot_bar: MergedBar,
+    pub left_bar: MergedBar,
+    pub right_bar: MergedBar,
+    pub merged_index: MergedIndex,
+    pub locked_reason: LockedReason,
+}
+
+// ============================================================
+// 缺口K线（笔层识别，随 CompletedBi 传出）
+// ============================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GapDirection { Up, Down }
+
+#[derive(Debug, Clone, Copy)]
+pub struct GapBar {
+    pub raw_index: BarIndex,
+    pub merged_index: MergedIndex,
+    pub high: Price,
+    pub low: Price,
+    pub gap_direction: GapDirection,
+    pub gap_size: Price,          // 缺口K线近端边界与前笔终点极值的价差
+    pub crossed_prev_bi_extreme: bool,
+    pub crossed_extreme_price: Price, // 被越过的前笔极值；未越过时填 0.0
+}
+
+// ============================================================
+// 完成笔（段A → 段B 的接口事件）
+// ============================================================
+
+#[derive(Debug, Clone)]
+pub struct CompletedBi {
+    pub direction: Direction,
+    pub start_fx: LockedFenxing,
+    pub end_fx: LockedFenxing,
+    pub start_merged_idx: MergedIndex,
+    pub end_merged_idx: MergedIndex,
+    pub high: Price,
+    pub low: Price,
+    pub bi_index: u32,
+    pub confirm_reason: ConfirmReason,
+    pub gap_bars: Vec<GapBar>,   // 本笔内部缺口K线，按时间序
+}
+
+// ============================================================
+// 特征序列元素（段B 内部）
+// ============================================================
+
+#[derive(Debug, Clone, Copy)]
+pub struct FeatureElement {
+    pub direction: Direction,
+    pub high: Price,
+    pub low: Price,
+    pub bi_index: u32,
+    pub gap_bar: Option<GapBar>, // 该元素对应笔若含缺口K线，取首个
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct LockedFeatureFenxing {
+    pub kind: FenxingKind,
+    pub pivot: FeatureElement,
+    pub left: FeatureElement,
+    pub right: FeatureElement,
+    pub locked_reason: LockedReason,
+    pub has_gap: bool,           // 该分型右元素与左元素之间是否存在缺口
+}
+
+// ============================================================
+// 完成线段（段B → 段C 的接口事件，段C暂搁置）
+// ============================================================
+
+#[derive(Debug, Clone)]
+pub struct CompletedXianduan {
+    pub direction: Direction,
+    pub start_bi_index: u32,
+    pub end_bi_index: u32,
+    pub start_merged_idx: MergedIndex,
+    pub end_merged_idx: MergedIndex,
+    pub high: Price,
+    pub low: Price,
+    pub xianduan_index: u32,
+    pub confirm_reason: ConfirmReason,
+    pub feature_seq_snapshot: Vec<FeatureElement>, // 可选诊断
+}
+
+// ============================================================
+// 段A：包含处理层
+// ============================================================
+
+pub struct MergeLayer {
+    confirmed: Vec<MergedBar>,
+    pending_active: Option<MergedBar>,
+    merge_direction: Option<Direction>,
+}
+
+impl MergeLayer {
+    pub fn new() -> Self {
+        Self { confirmed: Vec::new(), pending_active: None, merge_direction: None }
+    }
+
+    /// 接收原始K线，输出已确定的合并K线
+    pub fn on_input(&mut self, bar: RawBar) -> Vec<MergedBar> {
+        match self.pending_active {
+            Some(mut pending) => {
+                if pending.converage(bar) {
+                    // 延伸 pending_active
+                    pending.extend(bar);
+                    self.pending_active = Some(pending);
+                } else {
+                    // 终结 pending_active，输出并创建新 pending_active
+                    let confirmed_mb = pending;
+                    let new_mb = MergedBar {
+                        index: confirmed_mb.index + 1,
+                        high: bar.high,
+                        low: bar.low,
+                        direction: if bar.high > confirmed_mb.high { Direction::Up } else { Direction::Down },
+                        source_range: (bar.index, bar.index),
+                    };
+                    self.confirmed.push(confirmed_mb);
+                    self.pending_active = Some(new_mb);
+                    return vec![confirmed_mb]        
+                }
+                Vec::new()
+            },
+            None => {
+                // 初始化 pending_active
+                let mb = MergedBar {
+                    index: 0,
+                    high: bar.high,
+                    low: bar.low,
+                    direction: Direction::Up, // 初始方向暂定为 Up，实际可根据后续K线调整
+                    source_range: (bar.index, bar.index),
+                };
+                self.pending_active = Some(mb);
+                Vec::new()
+            },
+        }
+    }
+
+    pub fn final_state(&self) -> (Vec<MergedBar>, Option<MergedBar>) {
+        (self.confirmed.clone(), self.pending_active)
+    }
+}
+
+// ============================================================
+// 段A：分型层
+// ============================================================
+
+pub struct FenxingLayer {
+    confirmed: Vec<LockedFenxing>,
+    pending_candidate: Option<LockedFenxing>,
+}
+
+impl FenxingLayer {
+    pub fn new() -> Self {
+        Self { confirmed: Vec::new(), pending_candidate: None }
+    }
+
+    pub fn on_input(&mut self, mb: MergedBar) -> Vec<LockedFenxing> {
+        match self.pending_candidate {
+            Some(mut candidate) => {
+                if candidate.pivot_bar.direction == mb.direction || candidate.pivot_bar.index == candidate.left_bar.index {
+                    // 延伸候选
+                    candidate.left_bar = candidate.pivot_bar;
+                    candidate.pivot_bar = mb;
+                    self.pending_candidate = Some(candidate);
+                    return Vec::new()
+                }
+                candidate.right_bar = mb;
+                candidate.kind = if mb.direction.is_up() { FenxingKind::Bottom } else { FenxingKind::Top };
+                self.confirmed.push(candidate);
+                let new_candidate = LockedFenxing {
+                    kind: candidate.kind.opposite(), 
+                    pivot_bar: mb,
+                    left_bar: candidate.pivot_bar,
+                    right_bar: mb,
+                    merged_index: mb.index,
+                    locked_reason: LockedReason::ConsumedByBi, 
+                };
+                self.pending_candidate = Some(new_candidate);
+                return vec![candidate]
+            },
+            None => {
+                let candidate = LockedFenxing {
+                    kind: FenxingKind::Top, // 初始假设
+                    pivot_bar: mb,
+                    left_bar: mb,
+                    right_bar: mb,
+                    merged_index: mb.index,
+                    locked_reason: LockedReason::ConsumedByBi, // 初始假设
+                };
+                self.pending_candidate = Some(candidate);
+            },
+        }    
+        Vec::new()
+    }
+
+    pub fn final_state(&self) -> (Vec<LockedFenxing>, Option<LockedFenxing>) {
+        (self.confirmed.clone(), self.pending_candidate)
+    }
+}
+
+// ============================================================
+// 段A：笔层
+// ============================================================
+
+pub struct BiLayer {
+    confirmed: Vec<CompletedBi>,
+    pending_bi: Option<PendingBi>,
+    last_confirmed_bi: Option<CompletedBi>,
+}
+
+pub struct PendingBi {
+    pub direction: Direction,
+    pub start_fx: LockedFenxing,
+    pub latest_fx: LockedFenxing,
+    pub high: Price,
+    pub low: Price,
+    pub gap_bars: Vec<GapBar>,
+}
+
+impl BiLayer {
+    pub fn new() -> Self {
+        Self { confirmed: Vec::new(), pending_bi: None, last_confirmed_bi: None }
+    }
+
+    /// 接收锁定分型；若产生完成笔，返回 CompletedBi 列表
+    pub fn on_input(&mut self, fx: LockedFenxing) -> Vec<CompletedBi> {
+        // TODO: 更新 pending_bi（延伸/终结/撤销候选）
+        // TODO: 识别缺口K线：需要原始K线流，实际实现中由上层传入或笔层持有最近原始K线窗口
+        let out: Vec<CompletedBi> = Vec::new();
+        for bi in &out {
+            self.confirmed.push(bi.clone());
+            self.last_confirmed_bi = Some(bi.clone());
+        }
+        out
+    }
+
+    /// 缺口K线识别入口（由原始K线流直接驱动，或由合并层透传）
+    pub fn observe_raw_bar(&mut self, _bar: RawBar, _merged_idx: MergedIndex) {
+        // TODO: 若 pending_bi 存在且该K线构成缺口K线，推入 pending_bi.gap_bars
+    }
+
+    pub fn final_state(&self) -> (Vec<CompletedBi>, Option<PendingBi>) {
+        (self.confirmed.clone(), self.pending_bi.as_ref().map(|pb| PendingBi {
+            direction: pb.direction,
+            start_fx: pb.start_fx,
+            latest_fx: pb.latest_fx,
+            high: pb.high,
+                low: pb.low,
+                gap_bars: pb.gap_bars.clone(),
+            }))
+    }
+}
+
+// ============================================================
+// 段B：特征序列层
+// ============================================================
+
+pub struct FeatureSeqLayer {
+    confirmed_fx: Vec<LockedFeatureFenxing>,
+    pending_elements: Vec<FeatureElement>,
+    pending_candidate: Option<LockedFeatureFenxing>,
+}
+
+impl FeatureSeqLayer {
+    pub fn new() -> Self {
+        Self { confirmed_fx: Vec::new(), pending_elements: Vec::new(), pending_candidate: None }
+    }
+
+    pub fn on_input(&mut self, bi: &CompletedBi) -> Vec<LockedFeatureFenxing> {
+        // TODO: 将 CompletedBi 转为 FeatureElement，做包含处理与分型判断
+        let out: Vec<LockedFeatureFenxing> = Vec::new();
+        for fx in &out {
+            self.confirmed_fx.push(*fx);
+        }
+        out
+    }
+
+    pub fn final_state(&self) -> (Vec<LockedFeatureFenxing>, Option<LockedFeatureFenxing>) {
+        (self.confirmed_fx.clone(), self.pending_candidate)
+    }
+}
+
+// ============================================================
+// 段B：线段层
+// ============================================================
+
+pub struct XianduanLayer {
+    confirmed: Vec<CompletedXianduan>,
+    pending_xianduan: Option<PendingXianduan>,
+}
+
+pub struct PendingXianduan {
+    pub direction: Direction,
+    pub start_bi_index: u32,
+    pub latest_bi_index: u32,
+    pub high: Price,
+    pub low: Price,
+    pub feature_break_candidate: bool,   // 常规路径候选
+    pub gap_cross_candidate: bool,       // 缺口成段候选
+}
+
+impl XianduanLayer {
+    pub fn new() -> Self {
+        Self { confirmed: Vec::new(), pending_xianduan: None }
+    }
+
+    /// 消费完成笔：更新缺口成段候选 + 交给特征序列层
+    pub fn on_input_bi(&mut self, bi: &CompletedBi) -> Vec<CompletedXianduan> {
+        // TODO: 判断 bi.gap_bars 是否越过前一线段极值 → gap_cross_candidate
+        // TODO: 更新 pending_xianduan
+        let out: Vec<CompletedXianduan> = Vec::new();
+        self.confirmed.extend(out.iter().cloned());
+        out
+    }
+
+    /// 消费特征序列锁定分型：走常规路径
+    pub fn on_input_feature_fx(&mut self, fx: &LockedFeatureFenxing) -> Vec<CompletedXianduan> {
+        // TODO: 特征序列破坏判定
+        let out: Vec<CompletedXianduan> = Vec::new();
+        self.confirmed.extend(out.iter().cloned());
+        out
+    }
+
+    pub fn final_state(&self) -> (Vec<CompletedXianduan>, Option<PendingXianduan>) {
+        // PendingXianduan 非 Copy，这里用 clone 或手动构造快照
+        (self.confirmed.clone(), None)
+    }
+}
+
+// ============================================================
+// 段C：占位
+// ============================================================
+
+pub struct SegmentC;
+
+impl SegmentC {
+    pub fn on_input(&mut self, xd: &CompletedXianduan) {
+        // 暂搁置：仅记录
+        let _ = xd;
+    }
+}
+
+// ============================================================
+// 管道驱动
+// ============================================================
+
+pub struct Pipeline {
+    pub merge: MergeLayer,
+    pub fenxing: FenxingLayer,
+    pub bi: BiLayer,
+    pub feature_seq: FeatureSeqLayer,
+    pub xianduan: XianduanLayer,
+    pub segment_c: SegmentC,
+}
+
+impl Pipeline {
+    pub fn new() -> Self {
+        Self {
+            merge: MergeLayer::new(),
+            fenxing: FenxingLayer::new(),
+            bi: BiLayer::new(),
+            feature_seq: FeatureSeqLayer::new(),
+            xianduan: XianduanLayer::new(),
+            segment_c: SegmentC,
+        }
+    }
+
+    pub fn on_raw_bar(&mut self, bar: RawBar) {
+        // 笔层需要原始K线识别缺口，先观察
+        // 合并索引暂用 confirmed 长度 + pending 存在性估计，实际实现需由合并层回填
+        self.bi.observe_raw_bar(bar, 0);
+
+        for mb in self.merge.on_input(bar) {
+            for fx in self.fenxing.on_input(mb) {
+                for bi in self.bi.on_input(fx) {
+                    for ffx in self.feature_seq.on_input(&bi) {
+                        for xd in self.xianduan.on_input_feature_fx(&ffx) {
+                            self.segment_c.on_input(&xd);
+                        }
+                    }
+                    for xd in self.xianduan.on_input_bi(&bi) {
+                        self.segment_c.on_input(&xd);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn final_snapshot(&self) {
+        let _a_merge = self.merge.final_state();
+        let _a_fenxing = self.fenxing.final_state();
+        let _a_bi = self.bi.final_state();
+        let _b_feature = self.feature_seq.final_state();
+        let _b_xianduan = self.xianduan.final_state();
+        // 各层 confirmed + pending 分别输出，不强行确认 pending
+    }
+}
+
+#[cfg(test)]
+mod integration_tests {
+    use super::*;
+
+    /// 手工构造的 40 根K线：上涨 → 下跌 → 上涨 → 下跌
+    /// high/low 成对给出，索引即数组下标
+    fn sample_bars() -> (Vec<Price>, Vec<Price>) {
+        let high: Vec<Price> = vec![
+            10.0, 10.5, 11.0, 11.5, 12.0, 12.5, 13.0, 13.5, 14.0, 14.5,
+            15.0, 14.8, 14.5, 14.0, 13.5, 13.0, 12.5, 12.0, 11.5, 11.0,
+            10.5, 10.0, 10.5, 11.0, 11.5, 12.0, 12.5, 13.0, 13.5, 14.0,
+            14.5, 15.0, 14.8, 14.5, 14.0, 13.5, 13.0, 12.5, 12.0, 11.5,
+        ];
+        let low: Vec<Price> = vec![
+             9.5, 10.0, 10.5, 11.0, 11.5, 12.0, 12.5, 13.0, 13.5, 14.0,
+            14.5, 14.3, 14.0, 13.5, 13.0, 12.5, 12.0, 11.5, 11.0, 10.5,
+            10.0,  9.5, 10.0, 10.5, 11.0, 11.5, 12.0, 12.5, 13.0, 13.5,
+            14.0, 14.5, 14.3, 14.0, 13.5, 13.0, 12.5, 12.0, 11.5, 11.0,
+        ];
+        (high, low)
+    }
+
+    fn drive_pipeline(high: &[Price], low: &[Price]) -> Pipeline {
+        assert_eq!(high.len(), low.len(), "high/low 长度必须一致");
+        let mut pipeline = Pipeline::new();
+        for i in 0..high.len() {
+            let bar = RawBar {
+                index: i as BarIndex,
+                high: high[i],
+                low: low[i],
+            };
+            pipeline.on_raw_bar(bar);
+        }
+        pipeline
+    }
+
+    #[test]
+    fn pipeline_runs_end_to_end_without_panic() {
+        let (high, low) = sample_bars();
+        let _pipeline = drive_pipeline(&high, &low);
+        // 能跑完即通过；算法填充后在此追加结构断言
+    }
+
+    #[test]
+    fn final_snapshot_separates_confirmed_and_pending() {
+        let (high, low) = sample_bars();
+        let pipeline = drive_pipeline(&high, &low);
+
+        let (merge_confirmed, merge_pending) = pipeline.merge.final_state();
+        let (fenxing_confirmed, fenxing_pending) = pipeline.fenxing.final_state();
+        let (bi_confirmed, bi_pending) = pipeline.bi.final_state();
+        let (feature_confirmed, feature_pending) = pipeline.feature_seq.final_state();
+        let (xianduan_confirmed, xianduan_pending) = pipeline.xianduan.final_state();
+
+        // 各层 confirmed 与 pending 是分离的两部分，pending 不应出现在 confirmed 尾部
+        // 这里用长度关系做弱断言：pending 若存在，它不在 confirmed 中（类型不同层无法直接比，
+        // 但至少确认 final_state 同时返回了两部分，没有把 pending 强行推入 confirmed）
+        let _ = (merge_confirmed, merge_pending);
+        let _ = (fenxing_confirmed, fenxing_pending);
+        let _ = (bi_confirmed, bi_pending);
+        let _ = (feature_confirmed, feature_pending);
+        let _ = (xianduan_confirmed, xianduan_pending);
+
+        // 流结束后，管道仍可安全调用 final_state 两次（幂等性）
+        let _ = pipeline.merge.final_state();
+        let _ = pipeline.bi.final_state();
+    }
+
+    #[test]
+    fn confirmed_outputs_are_monotonic_and_indexed_within_range() {
+        let (high, low) = sample_bars();
+        let pipeline = drive_pipeline(&high, &low);
+        let n = high.len() as BarIndex;
+
+        let (merge_confirmed, _) = pipeline.merge.final_state();
+        for mb in &merge_confirmed {
+            let (s, e) = mb.source_range;
+            assert!(s <= e, "合并K线 source_range 起点应不大于终点");
+            assert!(e < n, "合并K线 source_range 终点越界");
+        }
+        // 合并K线索引单调
+        for w in merge_confirmed.windows(2) {
+            assert!(w[0].index < w[1].index, "合并K线索引应严格递增");
+        }
+
+        let (bi_confirmed, _) = pipeline.bi.final_state();
+        for bi in &bi_confirmed {
+            assert!(bi.start_merged_idx <= bi.end_merged_idx);
+            assert!(bi.low <= bi.high, "笔的 low 应不大于 high");
+            // gap_bars 索引应在原始范围内
+            for gb in &bi.gap_bars {
+                assert!(gb.raw_index < n, "缺口K线原始索引越界");
+            }
+        }
+        // 完成笔序号单调
+        for w in bi_confirmed.windows(2) {
+            assert!(w[0].bi_index < w[1].bi_index, "笔序号应严格递增");
+        }
+
+        let (xd_confirmed, _) = pipeline.xianduan.final_state();
+        for xd in &xd_confirmed {
+            assert!(xd.start_bi_index <= xd.end_bi_index);
+            assert!(xd.low <= xd.high);
+        }
+    }
+
+    #[test]
+    fn pending_not_forced_into_confirmed_at_stream_end() {
+        // 构造一个在流结束时明显处于延伸中的序列：
+        // 连续上涨后截断，笔层应保留 pending 笔而非强行确认
+        let high: Vec<Price> = vec![10.0, 11.0, 12.0, 13.0, 14.0, 15.0];
+        let low: Vec<Price>  = vec![ 9.0, 10.0, 11.0, 12.0, 13.0, 14.0];
+        let pipeline = drive_pipeline(&high, &low);
+
+        let (bi_confirmed, bi_pending) = pipeline.bi.final_state();
+        // 单边上涨不应产生已完成的笔（没有反向分型终结它）
+        assert!(
+            bi_confirmed.is_empty(),
+            "单边序列不应产生完成笔，实际 {} 笔",
+            bi_confirmed.len()
+        );
+        // pending 应保留延伸中的笔（算法填充后此断言才有意义；
+        // 当前 TODO 实现下 pending 可能为 None，故用弱断言：不 panic 即可）
+        let _ = bi_pending;
+    }
+
+    #[test]
+    fn empty_input_is_safe() {
+        let high: Vec<Price> = vec![];
+        let low: Vec<Price> = vec![];
+        let pipeline = drive_pipeline(&high, &low);
+        let (merge_confirmed, merge_pending) = pipeline.merge.final_state();
+        assert!(merge_confirmed.is_empty());
+        assert!(merge_pending.is_none());
+    }
+
+    #[test]
+    fn single_bar_is_safe() {
+        let high = vec![10.0];
+        let low = vec![9.0];
+        let pipeline = drive_pipeline(&high, &low);
+        let (merge_confirmed, _) = pipeline.merge.final_state();
+        // 单根K线不足以构成任何确定合并K线，confirmed 应为空或至多一根 pending
+        assert!(merge_confirmed.is_empty());
+    }
+}

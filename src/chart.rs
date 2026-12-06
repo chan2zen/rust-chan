@@ -34,9 +34,9 @@ impl<'a> Chart<'a> {
             let low = self.lows[i];
 
             if low > prev_high {
-                self.gaps.insert(i, (low, prev_high));
+                self.gaps.insert(i, (high, prev_high));
             } else if high < prev_low {
-                self.gaps.insert(i, (prev_low, high));
+                self.gaps.insert(i, (prev_low, low));
             }
             match (high.total_cmp(&prev_high), low.total_cmp(&prev_low), up) {
                 (std::cmp::Ordering::Greater, std::cmp::Ordering::Greater, true) |
@@ -60,6 +60,7 @@ impl<'a> Chart<'a> {
                         let low = if up { self.get_low_at(from) } else { prev_low };
                         let count = self.bar_count(from, to);
                         self.judger.step(Stroke::new(from, to, count, high, low, up), &self.gaps);
+                        self.gaps.clear();
                     }
                     prev_high = high;
                     prev_low = low;
@@ -87,6 +88,7 @@ impl<'a> Chart<'a> {
             let low = if up { self.get_low_at(from) } else { prev_low };
             let count = self.bar_count(from, to);
             self.judger.step(Stroke::new(from, to, count, high, low, up), &self.gaps);
+            self.gaps.clear();
         }
     }
 
@@ -103,12 +105,25 @@ impl<'a> Chart<'a> {
     
     pub fn bar_count(&self, from: usize, to: usize) -> usize { 
         let mut count = 0;
+        let mut b = from + 1;
+        let mut e = to - 1;
+        let mut t = to;
         for i in from..=to { 
             if let Some(v) = self.merged.get(&i) {
                 if i > from && *v > 0 { 
+                    if i == b { 
+                        b = 0;
+                    } else if i == e {
+                        e = 0;
+                    } else if i == t {
+                        t = 0;
+                    }
                     continue;
                 }
             }
+            count += 1;
+        }
+        if count + 1 == BI_COUNT && (b + e) > 0 && t > 0 && (to - from + 1) >= BI_COUNT { // 新笔?
             count += 1;
         }
         count

@@ -108,8 +108,16 @@ pub trait Judger {
     fn get_vertexes(&mut self) -> Vec<Vertex> {
         let strokes = self.get_strokes();
         let mut vertices = Vec::with_capacity(strokes.len());
+        let mut skip = false;
         
         for (i, stroke) in strokes.iter().enumerate() {
+            if !stroke.is_done() { // 修复左包含的未完成笔，跳过
+                skip = true;
+                continue;
+            } else if skip {
+                skip = false;
+                continue;
+            }
             // 只添加起点（除了第一笔）
             if i == 0 {
                 let start_edge = if stroke.up { Edge::Trough } else { Edge::Peak };
@@ -159,11 +167,16 @@ impl Judger for DefaultJudger {
                             self.strokes.push(stroke);
                         },
                         Include::Right | Include::Equal => {
-                            if let Some(gap) = gaps.last() {
-                                if self.leap && *gap.0 >= stroke.from && stroke.count < BI_COUNT {
-                                    stroke.mark_done();
-                                } 
-                            };
+                            if self.leap && stroke.count < BI_COUNT && last_stroke.is_done() {
+                                for gap in gaps.iter().rev() {
+                                    let (high, low) = gap.1;
+                                    if (stroke.up && *high > last_stroke.high && *low < last_stroke.high) 
+                                        || (!stroke.up && *high > last_stroke.low && *low < last_stroke.low) {
+                                        stroke.mark_done();
+                                        break;
+                                    }
+                                }
+                            }
                             let need_extend = match (last_stroke.is_done(), self.strokes.len() > 1) {
                                 // 检查前一个是否未完成，只要有一个未完成就要合并笔进行延申
                                 (true, true) => {
