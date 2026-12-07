@@ -53,15 +53,7 @@ impl<'a> Chart<'a> {
                         self.peak_troughs.insert(0, if up { Edge::Trough } else { Edge::Peak });
                     }
                     self.peak_troughs.insert(i - 1, if up { Edge::Peak } else { Edge::Trough });
-                    if self.peak_troughs.len() > 1 {
-                        let from = *self.peak_troughs.keys().nth(self.peak_troughs.len() - 2).unwrap();
-                        let to = i - 1;
-                        let high = if up { prev_high } else { self.get_high_at(from) };
-                        let low = if up { self.get_low_at(from) } else { prev_low };
-                        let count = self.bar_count(from, to);
-                        self.judger.step(Stroke::new(from, to, count, high, low, up), &self.gaps);
-                        self.gaps.clear();
-                    }
+                    self.try_step(up, prev_high, prev_low, i - 1);
                     prev_high = high;
                     prev_low = low;
                     merged_at = None;
@@ -81,9 +73,14 @@ impl<'a> Chart<'a> {
                 },
             }
         }
+        self.try_step(up, prev_high, prev_low, 0);
+    }
+
+    fn try_step(&mut self, up: bool, prev_high: f32, prev_low: f32, end_k_idx: usize) {
         if self.peak_troughs.len() > 1 {
-            let from = *self.peak_troughs.keys().nth(self.peak_troughs.len() - 1).unwrap();
-            let to = self.highs.len() - 1;
+            let from_peak_idx = self.peak_troughs.len() - if end_k_idx == 0 { 1 } else { 2 };
+            let from = *self.peak_troughs.keys().nth(from_peak_idx).unwrap();
+            let to = if end_k_idx == 0 { self.highs.len() - 1 } else { end_k_idx };
             let high = if up { prev_high } else { self.get_high_at(from) };
             let low = if up { self.get_low_at(from) } else { prev_low };
             let count = self.bar_count(from, to);
@@ -91,7 +88,7 @@ impl<'a> Chart<'a> {
             self.gaps.clear();
         }
     }
-
+    
     #[inline]
     fn handle_merge(&mut self, prev_high: f32, prev_low: f32, merged_at: &mut Option<usize>, i: usize) {
         let idx = i - 1;
