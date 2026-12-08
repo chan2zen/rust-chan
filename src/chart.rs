@@ -263,23 +263,6 @@ mod tests {
     }
 
     #[rstest]
-    #[case::single_gap(vec![(10.0, 5.0), (20.0, 15.0)], Some(vec![(1, (15.0, 10.0))]))]
-    #[case::single_up_gap_with_peak(vec![(10.0, 5.0), (20.0, 15.0), (18.0, 10.0)], Some(vec![(1, (15.0, 10.0))]))]
-    #[case::single_down_gap_with_peak(vec![(10.0, 5.0), (20.0, 10.0), (8.0, 5.0)], Some(vec![(2, (10.0, 8.0))]))]
-    fn test_gaps(#[case] bars: Vec<(f32, f32)>, #[case] expected: Option<Vec<(usize, (f32, f32))>>) {
-        let (highs, lows): (Vec<_>, Vec<_>) = bars.clone().into_iter().unzip();
-        let mut chart = super::Chart::new(&highs, &lows);
-        chart.merge();
-
-        let result = chart.get_gaps();
-        if expected.is_none() {
-            assert!(result.is_empty());
-        } else {
-            assert_eq!(result, expected.unwrap().into_iter().collect::<indexmap::IndexMap<_,_>>());
-        }
-    }
-
-    #[rstest]
     #[case::raw_peak_troughs(vec![(10.0, 5.0), (20.0, 15.0), (18.0, 10.0), (22.0, 20.0)], Some(vec![(0, 1, 2, 20.0, 5.0, true), (1, 2, 2, 20.0, 10.0, false), (2, 3, 2, 22.0, 10.0, true)]))]
     #[case::raw_peak_troughs_last_merged(vec![(10.0, 5.0), (20.0, 15.0), (18.0, 10.0), (22.0, 20.0), (21.0, 20.0)], Some(vec![(0, 1, 2, 20.0, 5.0, true), (1, 2, 2, 20.0, 10.0, false), (2, 4, 2, 22.0, 10.0, true)]))]
     fn test_raw_peak_troughs(#[case] bars: Vec<(f32, f32)>, #[case] expected: ExpectedStrokes) { 

@@ -221,18 +221,15 @@ impl Analyzer {
                                 if e.edge != last_range.vertexes[0].edge { 
                                     i -= 1;
                                 }
-                                if !valid { 
-                                    trading_ranges.pop();
-                                }
-                                status = Status::A0;
                                 i -= remains.len();
-                                continue;
                             } else if !valid { 
-                                trading_ranges.pop();
-                                status = Status::A0;
                                 i -= 1;
-                                continue;
                             }
+                            if !valid {
+                                trading_ranges.pop();
+                            }
+                            status = Status::A0;
+                            continue;
                         } else {
                             last_range.vertexes.push(e);
                         }
@@ -384,6 +381,10 @@ mod tests {
         let vertexes = Vertex::to_vertexs(vertex_values, None);
         let trading_ranges = Analyzer::analyze(&vertexes);
         let signals = Analyzer::signals(&trading_ranges, &vertexes);
+        if expected.is_none() {
+            assert_eq!(signals.len(), 0);
+            return;
+        }
         assert_eq!(signals, expected.unwrap());
     }
 }
