@@ -104,10 +104,10 @@ impl TradingRange {
     }
 
     fn find_leave_at(&self) -> usize {
-        let mut a = self.vertexes[0];
+        let mut a = self.vertexes[2];
         let mut leave_at = 0;
-        let b = self.vertexes[1];
-        for i in 2..self.vertexes.len() { 
+        let b = self.vertexes[3];
+        for i in 4..self.vertexes.len() { 
             let c = self.vertexes[i];
             if a.edge == c.edge && a.right_included(b, c){ 
                 a = c;
@@ -207,9 +207,6 @@ impl Analyzer {
                         if last_range.need_decompose() {
                             let remains = last_range.decompose();
                             if let Some(remains) = remains { 
-                                if e.edge != last_range.vertexes[0].edge { 
-                                    i -= 1;
-                                }
                                 status = Status::A0;
                                 i -= remains.len();
                                 continue;
@@ -369,7 +366,7 @@ mod tests {
     } 
 
     #[rstest]
-    #[case::sample(&[2.2, -0.59, 2.35, 0.86, 17.98, 3.47, 9.06, 6.14, 9.6, 6.41, 15.07, 8.61, 18.37, 6.45, 9.68, 6.87, 14.02, 11.14, 33.72, 24.3, 83.16, 40.37, 84.36, 57.03, 73.58, 20.99, 35.07, 25.68, 65.9], None)]
+    #[case::sample(&[95.79, 1558.95, 325.89, 1510.17, 1043.02, 2245.43, 1339.2, 1741.92, 998.23, 6124.04, 1664.93, 3186.72, 1849.65, 5178.19, 2638.3, 3301.21, 3016.53, 3587.03, 2733.92, 3731.69, 2635.09, 3674.4, 3040.69, 4258.86, 3455.04], None)]
     #[case::sell1(&[1.0, 2.0, 1.5, 2.5, 2.0, 4.0, 2.6, 4.5, 3.9, 5.0, 4.6, 4.7, 3.9], Some(vec![Signal::Buy(3, 30), Signal::Sell(1, 45), Signal::Sell(2, 55), Signal::Buy(3,50)]))]
     #[case::buy1_last(&[4.0, 1.5, 2.5, 2.0, 3.0, 1.0, 1.2, 0.9, 1.1, 0.8], Some(vec![Signal::Sell(3,30),Signal::Buy(1, 45)]))]
     #[case::buy1_reverse_last(&[1.0, 4.0, 1.5, 2.5, 2.0, 3.0, 1.0, 1.2, 0.9, 1.1, 0.8], Some(vec![Signal::Sell(3,35),Signal::Buy(1, 50)]))]
@@ -380,6 +377,11 @@ mod tests {
     fn test_analyzer_signals(#[case] vertex_values: &[f32], #[case] expected: Option<Vec<Signal>>) {
         let vertexes = Vertex::to_vertexs(vertex_values, None);
         let trading_ranges = Analyzer::analyze(&vertexes);
+        println!("\n\nlet trading_ranges = {:?};\n\n", trading_ranges.iter().map(|tr| (tr.start(), tr.end(), tr.get_support(), tr.get_resistance())).collect::<Vec<_>>());
+        for tr in &trading_ranges {
+            println!("trading range: start at {:?}, {:?}", tr.start(), tr.vertexes.iter().map(|v| v.value).collect::<Vec<f32>>());
+
+        }
         let signals = Analyzer::signals(&trading_ranges, &vertexes);
         if expected.is_none() {
             assert_eq!(signals.len(), 0);

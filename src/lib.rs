@@ -40,8 +40,10 @@ pub unsafe extern "C" fn analysis(DataLen: c_int, pfOUT: *mut c_float, pfINa_fra
             vertexes.push(vertex);
         }
     }
+    let mut log_enabled = false;
     if *mode > 1000.0 {
         *mode -= 1000.0;
+        log_enabled = true;
         log!("\n\nlet values = {:?};\n\n", vertexes.iter().map(|v| v.value).collect::<Vec<_>>());
     }
     let trading_ranges = analyzer::Analyzer::analyze(&vertexes);
@@ -54,6 +56,9 @@ pub unsafe extern "C" fn analysis(DataLen: c_int, pfOUT: *mut c_float, pfINa_fra
         return;
     }
     let mut last_end = None;
+    if log_enabled {
+        log!("\n\nlet trading_ranges = {:?};\n\n", trading_ranges.iter().map(|tr| (tr.start(), tr.end(), tr.get_support(), tr.get_resistance())).collect::<Vec<_>>());
+    }
     for tr in trading_ranges {
         match *mode {
             101.0 => { // 中枢高
